@@ -10,3 +10,5 @@ plotly>=5.15.0
 psutil
 networkx
 reportlab
+openpyxl
+xlsxwriter
