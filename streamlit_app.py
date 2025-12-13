@@ -1,18 +1,29 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-from mlxtend.frequent_patterns import apriori, association_rules
+import io
 import matplotlib.pyplot as plt
 import seaborn as sns
-import io
 
 st.set_page_config(page_title="Market Basket Analysis", layout="wide")
 
 st.title("Market Basket Analysis Suite — Streamlit App")
 st.write("Upload a CSV of transactions or a basket-style file and run Apriori / Association Rules.")
 
+# Import mlxtend with a helpful error message if dependencies are missing
+try:
+    from mlxtend.frequent_patterns import apriori, association_rules
+except Exception as e:
+    st.error(
+        "Required package mlxtend (and its dependencies scikit-learn/scipy) is not installed in the environment. "
+        "Please add 'mlxtend', 'scikit-learn', and 'scipy' to requirements.txt and redeploy.\n"
+        f"Import error: {e}"
+    )
+    st.stop()
+
+
 def detect_format(df):
-    cols = [c.lower() for c in df.columns]
+    cols = [str(c).lower() for c in df.columns]
     if "invoiceno" in cols or "invoice" in cols:
         if "description" in cols or "item" in cols or "product" in cols:
             return "invoice_description"
@@ -25,14 +36,16 @@ def detect_format(df):
         return "transaction_rows_single_col"
     return "unknown"
 
+
 def invoice_to_onehot(df, invoice_col=None, item_col=None):
     if invoice_col is None or item_col is None:
-        lc = {c.lower():c for c in df.columns}
+        lc = {str(c).lower():c for c in df.columns}
         invoice_col = lc.get("invoiceno") or lc.get("invoice") or invoice_col
         item_col = lc.get("description") or lc.get("item") or lc.get("product") or item_col
     df_grouped = df.groupby([invoice_col, item_col]).size().unstack(fill_value=0)
     df_onehot = df_grouped.applymap(lambda x: 1 if x>0 else 0)
     return df_onehot
+
 
 def transactions_to_onehot(list_of_txns):
     items = sorted({it for txn in list_of_txns for it in txn})
@@ -41,6 +54,7 @@ def transactions_to_onehot(list_of_txns):
         row = {it: (1 if it in txn else 0) for it in items}
         onehot.append(row)
     return pd.DataFrame(onehot)
+
 
 def parse_transactions_column(series):
     txns = []
@@ -54,6 +68,7 @@ def parse_transactions_column(series):
             parts = [p.strip() for p in val.split() if p.strip()]
             txns.append(parts)
     return txns
+
 
 uploaded = st.file_uploader("Upload transactions CSV", type=["csv","txt"], accept_multiple_files=False)
 sample_data = st.checkbox("Use example sample dataset (toy)")
@@ -81,9 +96,13 @@ else:
         st.write(f"Detected format: {fmt}")
         if fmt == "invoice_description":
             st.write("Converting invoice-description format to basket (one-hot).")
-            df_onehot = invoice_to_onehot(df)
+            try:
+                df_onehot = invoice_to_onehot(df)
+            except Exception as e:
+                st.error(f"Failed to convert invoice-description format: {e}")
+                st.stop()
         elif fmt == "transaction_rows":
-            col = [c for c in df.columns if c.lower() in ("items","transaction","items_list","basket")]
+            col = [c for c in df.columns if str(c).lower() in ("items","transaction","items_list","basket")]
             col = col[0] if col else df.columns[0]
             txns = parse_transactions_column(df[col])
             df_onehot = transactions_to_onehot(txns)
@@ -110,6 +129,18 @@ if df_onehot is not None:
     run_apriori = st.sidebar.button("Run Apriori")
 
     if run_apriori:
+        # Basic guard for very large datasets which can cause memory/time issues
+        n_txns, n_items = df_onehot.shape[0], df_onehot.shape[1]
+        if n_items > 400 or n_txns > 100000:
+            st.warning(
+                f"Dataset appears large (transactions={n_txns}, items={n_items}). Apriori may be very slow or run out of memory. "
+                "Consider increasing min_support, sampling transactions, or pre-aggregating item counts."
+            )
+            proceed = st.sidebar.checkbox("Proceed with Apriori on large dataset (may be slow)", value=False)
+            if not proceed:
+                st.info("Adjust parameters or sample your data, then run Apriori.")
+                st.stop()
+
         with st.spinner("Running Apriori..."):
             try:
                 frequent_itemsets = apriori(df_onehot, min_support=min_support, use_colnames=use_colnames)
@@ -119,9 +150,10 @@ if df_onehot is not None:
                 st.success(f"Apriori finished. Found {len(frequent_itemsets)} frequent itemsets.")
                 st.dataframe(frequent_itemsets.head(50))
                 st.download_button("Download frequent itemsets (CSV)", frequent_itemsets.to_csv(index=False).encode('utf-8'), file_name="frequent_itemsets.csv")
+            except MemoryError:
+                st.error("Apriori ran out of memory. Try increasing min_support or reducing the number of unique items/transactions.")
             except Exception as e:
                 st.error(f"Apriori failed: {e}")
-                st.stop()
 
         st.sidebar.header("Association rules")
         metric = st.sidebar.selectbox("metric", ["confidence","lift","leverage","conviction"], index=0)
@@ -139,21 +171,25 @@ if df_onehot is not None:
                 except Exception as e:
                     st.error(f"Association rules failed: {e}")
 
-        st.subheader("Support distribution of frequent itemsets")
-        fig, ax = plt.subplots(figsize=(6,3))
-        sns.histplot(frequent_itemsets["support"], bins=20, ax=ax)
-        ax.set_xlabel("Support")
-        st.pyplot(fig)
+        # plotting (wrapped in try/except in case plotting libs or data cause issues)
+        try:
+            st.subheader("Support distribution of frequent itemsets")
+            fig, ax = plt.subplots(figsize=(6,3))
+            sns.histplot(frequent_itemsets["support"], bins=20, ax=ax)
+            ax.set_xlabel("Support")
+            st.pyplot(fig)
 
-        st.subheader("Top itemsets by support")
-        top_n = st.slider("Top N itemsets to plot", 3, 30, 10)
-        top_itemsets = frequent_itemsets.head(top_n)
-        if not top_itemsets.empty:
-            names = [" , ".join(sorted(list(x))) for x in top_itemsets["itemsets"]]
-            fig2, ax2 = plt.subplots(figsize=(8, 0.4*len(names)+1))
-            sns.barplot(x=top_itemsets["support"], y=names, ax=ax2)
-            ax2.set_xlabel("Support")
-            st.pyplot(fig2)
+            st.subheader("Top itemsets by support")
+            top_n = st.slider("Top N itemsets to plot", 3, 30, 10)
+            top_itemsets = frequent_itemsets.head(top_n)
+            if not top_itemsets.empty:
+                names = [" , ".join(sorted(list(x))) for x in top_itemsets["itemsets"]]
+                fig2, ax2 = plt.subplots(figsize=(8, 0.4*len(names)+1))
+                sns.barplot(x=top_itemsets["support"], y=names, ax=ax2)
+                ax2.set_xlabel("Support")
+                st.pyplot(fig2)
+        except Exception as e:
+            st.warning(f"Plotting failed or no results to plot: {e}")
 
     st.markdown("---")
     st.caption("If your repository already has Market Basket analysis modules you'd like integrated, tell me which file(s) to import and I can modify this app to call them directly.")

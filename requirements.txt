@@ -2,5 +2,7 @@ streamlit>=1.24
 pandas>=1.5
 numpy
 mlxtend
+scikit-learn
+scipy
 matplotlib
 seaborn
