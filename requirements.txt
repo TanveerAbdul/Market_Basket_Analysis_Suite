@@ -6,3 +6,5 @@ scikit-learn
 scipy
 matplotlib
 seaborn
+plotly>=5.15.0
+psutil
